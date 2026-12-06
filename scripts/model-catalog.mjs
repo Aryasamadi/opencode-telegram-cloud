@@ -1,6 +1,6 @@
 // Shared models.dev catalog helpers.
 //
-// The OpenCode 2.2.5 variant generator only knows effort/reasoning options for
+// The OpenCode 2.4.5 variant generator only knows effort/reasoning options for
 // models listed in its models.dev catalog under the *same* provider id, and its
 // NVIDIA protocol special-cases minimax/glm into a plain thinking toggle. Custom
 // providers (or renamed models) therefore lose their reasoning variants and get
@@ -241,10 +241,48 @@ export function planConfig(config, catalog) {
         continue;
       }
       const patch = planModelPatch(entry);
-      if (patch) changes.push({ providerID, modelID, patch, catalogID: `${entry.providerID}/${entry.modelID}`, match: entry.match });
+      if (patch) changes.push({ providerID, modelID, entry, patch, catalogID: `${entry.providerID}/${entry.modelID}`, match: entry.match });
     }
   }
   return { changes, missed };
+}
+
+/**
+ * Apply everything the catalog says about one model to its config entry:
+ * capabilities.reasoning, safe limit, and the FULL effort variant set as explicit
+ * `variants: { id: { reasoningEffort: id } }` (config variants replace the
+ * protocol-generated ones, and some protocols drop catalog efforts — e.g.
+ * OpenCode's NVIDIA special-case for minimax and glm models — so explicit
+ * variants are the generic fix). Returns true when the entry changed.
+ */
+export function applyCatalogEntry(modelCfg, entry) {
+  if (!modelCfg || !entry) return false;
+  let changed = false;
+  const patch = planModelPatch(entry);
+  if (patch) changed = applyModelPatch(modelCfg, patch) || changed;
+  const efforts = expectedEffortIds(entry);
+  if (efforts.length) changed = applyVariantPatch(modelCfg, efforts) || changed;
+  return changed;
+}
+
+/**
+ * Root-cause hook for every path that writes models into opencode.json (workflow
+ * setup, /addmodel, manual provider registration): reconcile the WHOLE config with
+ * the catalog so future providers/models get capabilities, safe limits, and
+ * explicit reasoning variants immediately. Never throws on catalog problems when
+ * `onError` is provided; never touches or returns secret values.
+ */
+export async function applyCatalogToConfig(config, { catalog: preloaded, snapshot = DEFAULT_SNAPSHOT, url = CATALOG_URL, allowFetch = true } = {}) {
+  const catalog = preloaded ?? await loadCatalog({ snapshot, url, allowFetch });
+  const { changes, missed } = planConfig(config, catalog);
+  const applied = [];
+  for (const change of changes) {
+    const modelCfg = config.provider?.[change.providerID]?.models?.[change.modelID];
+    if (modelCfg && applyCatalogEntry(modelCfg, change.entry)) {
+      applied.push({ providerID: change.providerID, modelID: change.modelID, catalogID: change.catalogID, match: change.match });
+    }
+  }
+  return { applied, missed, catalog };
 }
 
 /**

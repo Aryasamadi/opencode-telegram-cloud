@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { applyCatalogToConfig } from "./model-catalog.mjs";
 
 function usage() {
   console.error([
@@ -38,14 +39,14 @@ function validateId(id) {
   }
 }
 
-function configFile() {
+export function configFile() {
   const home = process.env.HOME;
   if (!home) throw new Error("HOME is not set.");
   const configHome = process.env.XDG_CONFIG_HOME?.trim() || path.join(home, ".config");
   return process.env.OPENCODE_CONFIG_FILE || path.join(configHome, "opencode", "opencode.json");
 }
 
-async function readConfig(file) {
+export async function readConfig(file) {
   try {
     const parsed = JSON.parse(await readFile(file, "utf8"));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
@@ -56,14 +57,14 @@ async function readConfig(file) {
   }
 }
 
-async function writeConfig(file, config) {
+export async function writeConfig(file, config) {
   await mkdir(path.dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.tmp`;
   await writeFile(temp, JSON.stringify(config, null, 2) + "\n", { mode: 0o600, flag: "wx" });
   await rename(temp, file);
 }
 
-async function discoverModels(baseURL, apiKey) {
+export async function discoverModels(baseURL, apiKey) {
   let response;
   try {
     response = await fetch(`${baseURL.replace(/\/+$/, "")}/models`, {
@@ -84,6 +85,14 @@ async function discoverModels(baseURL, apiKey) {
     .filter((id) => typeof id === "string" && id.trim()).map((id) => id.trim()))];
   if (!ids.length) throw new Error("Provider /models returned no usable model IDs. Supply --model-id.");
   return ids;
+}
+
+/** Resolve an apiKey stored literally or as an OpenCode {env:NAME} reference. */
+export function resolveApiKey(apiKey, env = process.env) {
+  const value = typeof apiKey === "string" ? apiKey.trim() : "";
+  if (!value) return "";
+  const reference = value.match(/^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/);
+  return reference ? (env[reference[1]] ?? "").trim() : value;
 }
 
 async function addProvider(options) {
@@ -125,6 +134,24 @@ async function addProvider(options) {
     options: { baseURL, apiKey },
     models,
   };
+  // Root-cause hook: every provider/model written here (and any already present)
+  // immediately gets its models.dev capabilities, safe context/output limit, and
+  // explicit reasoning variants, so providers added later via /addmodel behave
+  // exactly like the ones fixed at workflow start. Best effort; never touches keys.
+  try {
+    const { applied, missed } = await applyCatalogToConfig(config, { allowFetch: true });
+    if (applied.length) {
+      process.stdout.write(
+        `Applied models.dev capabilities/limits/variants to ${applied.length} model(s): ` +
+          applied.map((a) => `${a.providerID}/${a.modelID}`).join(", ") + "\n",
+      );
+    }
+    if (missed.length) {
+      process.stdout.write(`${missed.length} model(s) not in models.dev keep OpenCode defaults.\n`);
+    }
+  } catch (error) {
+    process.stderr.write(`Warning: models.dev capability sync failed (${error.message}); models keep OpenCode defaults.\n`);
+  }
   await writeConfig(file, config);
   process.stdout.write(`Registered provider "${id}" with ${modelIDs.length} model(s). Open the model picker and tap Providers to refresh.\n`);
 }
@@ -186,9 +213,11 @@ async function listProviders() {
   }
 }
 
-const [command, ...rest] = process.argv.slice(2);
-if (!["add", "remove", "list"].includes(command)) usage();
-const options = argsToOptions(rest);
-if (command === "add") await addProvider(options);
-else if (command === "remove") await removeProvider(options);
-else await listProviders();
+if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+  const [command, ...rest] = process.argv.slice(2);
+  if (!["add", "remove", "list"].includes(command)) usage();
+  const options = argsToOptions(rest);
+  if (command === "add") await addProvider(options);
+  else if (command === "remove") await removeProvider(options);
+  else await listProviders();
+}

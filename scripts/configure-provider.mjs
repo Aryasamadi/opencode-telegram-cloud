@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { applyCatalogToConfig } from "./model-catalog.mjs";
 
 const values = {
   id: process.env.AI_PROVIDER_ID?.trim(),
@@ -103,6 +104,22 @@ config.provider[values.id] = {
   },
   models,
 };
+
+// Root-cause hook: give every configured model its models.dev capabilities, safe
+// context/output limit, and explicit reasoning variants right away, so any
+// provider/model — including ones added later — gets real variants and can never
+// trip the context-overflow "Invalid request" 400. Best effort; never touches keys.
+try {
+  const { applied } = await applyCatalogToConfig(config, { allowFetch: true });
+  if (applied.length) {
+    process.stdout.write(
+      `Applied models.dev capabilities/limits/variants to ${applied.length} model(s): ` +
+        applied.map((a) => `${a.providerID}/${a.modelID}`).join(", ") + "\n",
+    );
+  }
+} catch (error) {
+  process.stderr.write(`Warning: models.dev capability sync failed (${error.message}); models keep OpenCode defaults.\n`);
+}
 
 await writeFile(configPath, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
 process.stdout.write(

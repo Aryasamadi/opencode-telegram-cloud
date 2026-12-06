@@ -71,6 +71,33 @@ async function makeFixture(root) {
       '    await ctx.reply(t("variant.menu.empty"));',
       "}",
     ].join("\n"),
+    "app/services/config-reload-service.js": [
+      'import { logger } from "../../utils/logger.js";',
+      "async function reloadAndRefreshModelCatalog() {",
+      '    logger.info("[ConfigReload] OpenCode configuration reloaded");',
+      "}",
+    ].join("\n"),
+    "bot/handlers/prompt.js": [
+      'import { opencodeClient } from "../../opencode/client.js";',
+      "function buildPromptOptions(session, input, attachmentPart, selection) {",
+      "    const parts = [];",
+      "    const promptOptions = {",
+      "        sessionID: session.id,",
+      "        directory: session.directory,",
+      "        parts,",
+      "        ...(selection.agent ? { agent: selection.agent } : {}),",
+      "    };",
+      "    return promptOptions;",
+      "}",
+    ].join("\n"),
+    "bot/callbacks/agent-selection-callback-handler.js": [
+      'import { applyAgentConfiguredSettings, selectAgent, } from "../../app/services/agent-selection-service.js";',
+      "export async function handleAgentSelect(ctx, deps) {",
+      '        const agentName = callbackQuery.data.replace("agent:", "");',
+      "        selectAgent(agentName);",
+      "        const settingsApplied = await applyAgentConfiguredSettings(agentName);",
+      "    }",
+    ].join("\n"),
   };
   for (const [relative, content] of Object.entries(files)) {
     const target = path.join(root, relative);
@@ -105,12 +132,54 @@ test("provider-features patch installs overflow recovery and no-variants notice,
     const menu = await readFile(path.join(root, "bot/menus/variant-selection-menu.js"), "utf8");
     assert.match(menu, /has no reasoning variants/);
 
+    const hook = await readFile(path.join(root, "app/services/variant-reconcile-hook.js"), "utf8");
+    assert.match(hook, /export function reconcileVariantsAfterReload/);
+    assert.match(hook, /reconcile-reasoning-variants\.mjs/);
+    const reloadService = await readFile(path.join(root, "app/services/config-reload-service.js"), "utf8");
+    assert.match(reloadService, /import \{ reconcileVariantsAfterReload \} from "\.\/variant-reconcile-hook\.js";/);
+    assert.match(reloadService, /void reconcileVariantsAfterReload\(\);/);
+
     // Pre-existing patches still land on the fixture.
     const router = await readFile(path.join(root, "bot/routers/command-router.js"), "utf8");
     assert.match(router, /bot\.command\("removeprovider"/);
 
+    // The agent-mode layer: every prompt carries the active agent, the session
+    // is switched server-side, and /agent switches from a plain chat message.
+    const promptHandler = await readFile(path.join(root, "bot/handlers/prompt.js"), "utf8");
+    assert.match(promptHandler, /import \{ buildAgentModeDirective \} from "\.\.\/\.\.\/app\/services\/agent-mode-directive\.js";/);
+    assert.match(promptHandler, /\.\.\.\(selection\.agent \? \{ system: buildAgentModeDirective\(\{ agent: selection\.agent \}\) \} : \{\}\),/);
+
+    const agentSelection = await readFile(path.join(root, "bot/callbacks/agent-selection-callback-handler.js"), "utf8");
+    assert.match(agentSelection, /import \{ switchSessionAgent \} from "\.\.\/\.\.\/app\/services\/agent-switch-service\.js";/);
+    assert.match(agentSelection, /await switchSessionAgent\(agentName\);/);
+
+    const directive = await readFile(path.join(root, "app/services/agent-mode-directive.js"), "utf8");
+    assert.match(directive, /export function buildAgentModeDirective/);
+    assert.match(directive, /export function parseAgentSwitchCommand/);
+
+    const switchService = await readFile(path.join(root, "app/services/agent-switch-service.js"), "utf8");
+    assert.match(switchService, /export async function switchSessionAgent/);
+    assert.match(switchService, /requestAgentSwitch\(\{/);
+    assert.match(switchService, /buildAuthHeader\(server\)/);
+    assert.match(switchService, /getActiveOpencodeServer/);
+
+    const switchRequest = await readFile(path.join(root, "app/services/agent-switch-request.js"), "utf8");
+    assert.match(switchRequest, /export async function requestAgentSwitch/);
+    assert.match(switchRequest, /\/api\/session\/\$\{encodeURIComponent\(sessionID\)\}\/agent/);
+    assert.match(switchRequest, /JSON\.stringify\(\{ agent \}\)/);
+
+    const agentCommand = await readFile(path.join(root, "bot/commands/agent-switch-command.js"), "utf8");
+    assert.match(agentCommand, /export async function agentSwitchCommand/);
+    assert.match(agentCommand, /parseAgentSwitchCommand/);
+    assert.match(router, /import \{ agentSwitchCommand \} from "\.\.\/commands\/agent-switch-command\.js";/);
+    assert.match(router, /bot\.command\("agent", \(ctx\) => agentSwitchCommand\(ctx\)\);/);
+
+    const definitions = await readFile(path.join(root, "bot/commands/definitions.js"), "utf8");
+    assert.match(definitions, /command: "agent"/);
+    assert.match(definitions, /"agent",/);
+
     const snapshot = {};
-    for (const relative of ["app/managers/summary-aggregation-manager.js", "bot/menus/variant-selection-menu.js", "bot/routers/command-router.js", "app/services/overflow-recovery-service.js"]) {
+    for (const relative of ["app/managers/summary-aggregation-manager.js", "bot/menus/variant-selection-menu.js", "bot/routers/command-router.js", "app/services/overflow-recovery-service.js", "app/services/config-reload-service.js", "app/services/variant-reconcile-hook.js", "bot/handlers/prompt.js", "bot/callbacks/agent-selection-callback-handler.js", "app/services/agent-mode-directive.js", "app/services/agent-switch-service.js", "app/services/agent-switch-request.js", "bot/commands/agent-switch-command.js"]) {
       snapshot[relative] = await readFile(path.join(root, relative), "utf8");
     }
     const second = run();

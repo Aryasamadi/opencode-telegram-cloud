@@ -85,6 +85,48 @@ test("removes provider by case-insensitive ID/display name and fails truthfully 
   }
 });
 
+test("add applies models.dev capabilities, safe limits, and reasoning variants to new models", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "opencode-provider-caps-test-"));
+  const configFile = path.join(root, "config", "opencode.json");
+  await mkdir(path.dirname(configFile), { recursive: true });
+  await writeFile(configFile, JSON.stringify({ provider: {} }));
+  const env = { ...process.env, HOME: root, OPENCODE_CONFIG_FILE: configFile };
+  try {
+    const add = spawnSync(process.execPath, [script, "add", "--id", "future-provider",
+      "--name", "Future Provider", "--base-url", "https://api.example.test/v1",
+      "--api-key", "future-secret",
+      "--model-id", "minimaxai/minimax-m3.1-flash"], { env, encoding: "utf8" });
+    assert.equal(add.status, 0, add.stderr);
+    assert.doesNotMatch(add.stdout + add.stderr, /future-secret/);
+    const config = JSON.parse(await readFile(configFile, "utf8"));
+    const model = config.provider["future-provider"].models["minimaxai/minimax-m3.1-flash"];
+    // Capabilities + safe limit + full explicit effort variant set from the catalog.
+    assert.deepEqual(model.capabilities, {
+      reasoning: { supported: true, effort: ["low", "medium", "high", "xhigh", "max"] },
+    });
+    assert.deepEqual(model.limit, { context: 222822, output: 31457 });
+    assert.deepEqual(model.variants, {
+      low: { reasoningEffort: "low" },
+      medium: { reasoningEffort: "medium" },
+      high: { reasoningEffort: "high" },
+      xhigh: { reasoningEffort: "xhigh" },
+      max: { reasoningEffort: "max" },
+    });
+    assert.equal(config.provider["future-provider"].options.apiKey, "future-secret");
+
+    // A model unknown to models.dev is left as a plain {name} entry.
+    const addUnknown = spawnSync(process.execPath, [script, "add", "--id", "future-provider-2",
+      "--name", "Future Provider 2", "--base-url", "https://api.example.test/v1",
+      "--api-key", "future-secret-2", "--model-id", "brand-new-model-2099"], { env, encoding: "utf8" });
+    assert.equal(addUnknown.status, 0, addUnknown.stderr);
+    assert.match(addUnknown.stdout, /not in models\.dev/);
+    const config2 = JSON.parse(await readFile(configFile, "utf8"));
+    assert.deepEqual(config2.provider["future-provider-2"].models["brand-new-model-2099"], { name: "brand-new-model-2099" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("registers the selected model plus the full provider /models catalog", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "opencode-provider-catalog-test-"));
   const configFile = path.join(root, "config", "opencode.json");

@@ -23,6 +23,11 @@ server lifecycle.
   `opencode.json` before startup, reconciles dropped effort variants against the
   live server after startup, and makes the bot auto-compact + retry a session
   when a provider rejects an oversized context.
+- Makes an agent switch actually take effect for **every** agent: every prompt
+  states the active agent in an `[agent-mode]` block, a managed rule in the
+  global OpenCode instruction file makes that block authoritative, and the
+  session agent is switched server-side as soon as you pick a new agent
+  (`/agent <name>` or the inline picker).
 
 ## Required GitHub Actions secrets
 
@@ -63,6 +68,16 @@ config; it is referenced as `{env:AI_PROVIDER_API_KEY}` and supplied only to
 the OpenCode server process. The config is included in the encrypted
 checkpoint, so the provider remains available on later runner sessions.
 
+At every workflow start, after the checkpoint is restored and the optional
+provider is configured, `scripts/refresh-providers.mjs` re-queries the OpenAI-compatible
+`/models` endpoint of **every** configured provider. Newly released models are
+added, retired models are removed, and existing models keep their settings
+(capabilities, safe limits, and reasoning variants are re-applied from the
+models.dev catalog). A provider that is temporarily unreachable is reported and
+left unchanged; it never blocks the other providers. No API key is printed or
+rewritten. Use `node scripts/refresh-providers.mjs --dry-run` to preview the
+changes, or `--id <provider-id>` to refresh just one provider.
+
 After registration, send `/reload`, then use the upstream bot's existing
 `/models` → `Providers` menu. No parallel model picker or custom provider
 menu is added. The Cloud adapter also blocks `/opencode_start` and
@@ -77,7 +92,7 @@ https://opencode.ai/docs/providers/.
 
 ## Reasoning variants and context limits (all providers, all models)
 
-OpenCode 2.2.5 builds each model's reasoning variants from its models.dev
+OpenCode 2.4.5 builds each model's reasoning variants from its models.dev
 catalog entry under the *same* provider id, and special-cases some NVIDIA
 models (e.g. `minimax*`, `glm*`) down to a plain thinking toggle — so effort
 levels like `low`/`high`/`max` disappeared. Custom providers whose models are
@@ -109,6 +124,59 @@ This repository fixes all three generically, in three layers:
    `limit`+`actual`, or overflow phrasing in the message), compacts the session
    (`session.compact`) and resends the last user prompt exactly once, so a
    session survives even a provider that reports the overflow unusually.
+
+This also covers **future** providers and models, not just the ones present at
+startup: every path that writes models into `opencode.json` —
+`scripts/configure-provider.mjs` (secrets-based setup), `scripts/provider-manager.mjs`
+(the `/addmodel` Telegram command) — now applies the same models.dev
+capabilities, safe limits, and explicit reasoning variants to the whole config
+in the same write (`applyCatalogToConfig` in `scripts/model-catalog.mjs`), so a
+provider added later behaves exactly like one fixed at workflow start. In
+addition, the patched bot runs `scripts/reconcile-reasoning-variants.mjs`
+after every successful `/reload` when it runs from a repository checkout, so
+manual config edits are reconciled against the live server immediately. Models
+that models.dev does not know keep OpenCode's defaults and are protected by the
+runtime overflow recovery (layer 3).
+
+## Agent mode: switching agents actually takes effect
+
+Switching the agent in Telegram appeared to do nothing: the session was really
+on `build` (OpenCode's own `agent-switched` event, `session_v2.agent`, and the
+`agent` field of every later assistant message all said `build`), yet the
+model kept behaving like it was still in plan mode.
+
+The reason is how OpenCode announces a mode change: as a **synthetic
+conversation message**, the same shape a user can type. The notice is
+therefore indistinguishable from user text and it stays in the transcript
+forever. After a real switch from `plan` to `build`, the old "You are in Plan
+mode" notice is still there, and it keeps winning — the model can read the
+genuine "no longer in Plan mode" notice as a prompt injection and keep
+obeying the stale one. The server-side state was never the problem.
+
+This repository fixes it generically for every provider, model, and agent:
+
+1. **Per turn** — `scripts/agent-mode-directive.mjs` renders an `[agent-mode]`
+   block that names the agent that owns the turn. The patched bot prepends it
+   to every prompt (direct, queued, handed over, and the overflow-recovery
+   resend). The block names whichever agent is active, so it works for
+   `build`, `plan`, and every custom agent a project defines.
+2. **Privileged channel** — `scripts/configure-agent-mode-instructions.mjs`
+   installs a managed rule into the global OpenCode instruction file
+   (`~/.config/opencode/AGENTS.md`). That file is part of the system prompt,
+   is invisible in the conversation, and is re-read before the next model
+   request, so it is the one place where the block can be declared
+   authoritative. The merge is idempotent, keeps your own content, and
+   `--check` fails when the rule is missing or outdated. The workflow runs
+   it before starting OpenCode.
+3. **Immediate switch** — the patch also switches the session agent
+   server-side (`app/services/agent-switch-service.js`) when the agent is
+   changed, and adds a `/agent <name>` command so the agent can be switched
+   by typing, not only through the inline picker.
+
+Verified end to end against a real OpenCode 2.4.5 server: with the stale
+plan-mode notice still in the transcript, a prompt **without** the directive
+made the model answer `PLAN`, while a prompt **with** it made the model
+answer `BUILD` — with `agent=build` on the reply in both cases.
 
 ## Add a provider from Telegram
 

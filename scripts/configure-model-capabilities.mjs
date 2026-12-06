@@ -13,10 +13,9 @@ import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   DEFAULT_SNAPSHOT,
-  applyModelPatch,
+  applyCatalogToConfig,
   fetchCatalog,
   loadCatalog,
-  planConfig,
   saveSnapshot,
   trimCatalog,
 } from "./model-catalog.mjs";
@@ -128,23 +127,12 @@ async function main() {
     catalog = await loadCatalog({ snapshot: options.snapshot, allowFetch: !options.noFetch });
   }
 
-  const { changes, missed } = planConfig(config, catalog);
-  const applied = [];
-  for (const change of changes) {
-    const modelCfg = config.provider[change.providerID]?.models?.[change.modelID];
-    if (!modelCfg) continue;
-    if (applyModelPatch(modelCfg, change.patch)) applied.push(change);
-  }
+  // Full reconciliation: capabilities + safe limit + explicit effort variants.
+  const { applied, missed } = await applyCatalogToConfig(config, { catalog, snapshot: options.snapshot, allowFetch: !options.noFetch });
 
-  // Report provider/model ids and numeric limits only — never config values such as keys.
+  // Report provider/model ids and counts only — never config values such as keys.
   for (const change of applied) {
-    const parts = [];
-    if (change.patch.capabilities) {
-      const reasoning = change.patch.capabilities.reasoning;
-      parts.push(`capabilities.reasoning(supported=${reasoning.supported}${reasoning.effort ? `,effort=${reasoning.effort.length}` : ""}${reasoning.toggle ? ",toggle" : ""})`);
-    }
-    if (change.patch.limit) parts.push(`limit(context=${change.patch.limit.context},output=${change.patch.limit.output})`);
-    process.stdout.write(`  ${change.providerID}/${change.modelID}: +${parts.join(" +")} [models.dev ${change.catalogID}, match=${change.match}]\n`);
+    process.stdout.write(`  ${change.providerID}/${change.modelID} [models.dev ${change.catalogID}, match=${change.match}]\n`);
   }
   if (missed.length) {
     process.stdout.write(`  ${missed.length} model(s) not found in models.dev (left unchanged): ${missed.map((m) => `${m.providerID}/${m.modelID}`).join(", ")}\n`);

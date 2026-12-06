@@ -2,7 +2,7 @@
 // L2: post-start reconciliation of reasoning variants and limits against the LIVE
 // OpenCode server, for every provider and model — not just one.
 //
-// OpenCode 2.2.5's NVIDIA variant protocol drops catalog effort options for
+// OpenCode 2.4.5's NVIDIA variant protocol drops catalog effort options for
 // minimax*/glm* (it only builds a thinking toggle), and any provider protocol can
 // do the same. This script reads GET /api/model, compares each model's live variant
 // ids with the effort ids declared in models.dev, writes the missing ones as explicit

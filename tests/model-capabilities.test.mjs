@@ -320,6 +320,27 @@ test("reconcile CLI plans variant patches from a saved /api/model response witho
   }
 });
 
+test("applyCatalogToConfig reconciles the whole config (capabilities+limit+variants) idempotently", async () => {
+  const { applyCatalogToConfig } = await import("../scripts/model-catalog.mjs");
+  const config = {
+    provider: {
+      nvidia: {
+        options: { apiKey: "secret" },
+        models: { "minimaxai/minimax-m3.1-flash": { name: "x" }, "unknown-xyz": { name: "y" } },
+      },
+    },
+  };
+  const first = await applyCatalogToConfig(config, { catalog });
+  assert.equal(first.applied.length, 1);
+  assert.deepEqual(first.missed, [{ providerID: "nvidia", modelID: "unknown-xyz" }]);
+  const model = config.provider.nvidia.models["minimaxai/minimax-m3.1-flash"];
+  assert.deepEqual(model.variants.max, { reasoningEffort: "max" });
+  assert.equal(model.limit.context, 222822);
+  const second = await applyCatalogToConfig(config, { catalog });
+  assert.equal(second.applied.length, 0, "second run must be a no-op");
+  assert.equal(config.provider.nvidia.options.apiKey, "secret");
+});
+
 test("the committed snapshot loads and resolves the models used in production", async () => {
   const index = buildIndex(await loadSnapshot());
   const minimax = findModelEntry(index, "nvidia", "minimaxai/minimax-m3.1-flash");

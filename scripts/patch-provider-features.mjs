@@ -20,31 +20,226 @@ async function patch(file, transform, label) {
   return next !== source;
 }
 
+// ---------------------------------------------------------------------------
+// Agent mode: make an agent switch actually take effect.
+//
+// OpenCode announces an agent-mode change as a synthetic conversation message,
+// which is indistinguishable from text the user typed. A stale "you are in
+// Plan mode" notice therefore survives in the session history and keeps
+// overriding a real switch to build, so switching appears to do nothing.
+// The authoritative statement of the active agent is sent through OpenCode's
+// `system` prompt field on every prompt; this module is the single source of
+// truth for it and is copied verbatim into the installed package.
+// ---------------------------------------------------------------------------
+const agentModeDirectiveSource = await readFile(new URL("./agent-mode-directive.mjs", import.meta.url), "utf8");
+const agentModeDirectivePath = path.join(packageRoot, "app/services/agent-mode-directive.js");
+const installedDirective = await readFile(agentModeDirectivePath, "utf8").catch(() => null);
+if (installedDirective !== agentModeDirectiveSource) {
+  await writeFile(agentModeDirectivePath, agentModeDirectiveSource, { mode: 0o644 });
+}
+
+// Switches the session agent server-side, so the change is effective for the
+// next turn even before a prompt carries the agent field. Best effort: the
+// next prompt still carries the agent, so a failure here is not fatal.
+//
+// The upstream V2 facade does not expose session.switchAgent, so the
+// documented public endpoint (POST /api/session/{id}/agent) is called
+// directly with the server credentials. The request itself lives in
+// scripts/agent-switch-request.mjs, which is copied verbatim into the
+// package next to the thin bot-side binding.
+const agentSwitchRequestSource = await readFile(new URL("./agent-switch-request.mjs", import.meta.url), "utf8");
+const agentSwitchRequestPath = path.join(packageRoot, "app/services/agent-switch-request.js");
+const installedSwitchRequest = await readFile(agentSwitchRequestPath, "utf8").catch(() => null);
+if (installedSwitchRequest !== agentSwitchRequestSource) {
+  await writeFile(agentSwitchRequestPath, agentSwitchRequestSource, { mode: 0o644 });
+}
+
+const agentSwitchServicePath = path.join(packageRoot, "app/services/agent-switch-service.js");
+const agentSwitchService = `import { opencodeClient, opencodeServerVersion } from "../../opencode/client.js";
+import { getActiveOpencodeServer } from "../../opencode/server-target.js";
+import { getCurrentSession } from "./session-service.js";
+import { buildAuthHeader, requestAgentSwitch } from "./agent-switch-request.js";
+import { logger } from "../../utils/logger.js";
+
+/**
+ * Switches the OpenCode session to another agent, server-side.
+ *
+ * Returns true when the server accepted the switch. Never throws: the caller
+ * still stores the agent locally, and the next prompt carries it as well.
+ */
+export async function switchSessionAgent(agentName) {
+    const session = getCurrentSession();
+    if (!session?.id) {
+        logger.debug("[AgentSwitch] No current session; keeping the agent change local only.");
+        return false;
+    }
+    if (opencodeServerVersion !== "v2") {
+        const switchAgent = opencodeClient.session?.switchAgent;
+        if (typeof switchAgent !== "function") {
+            logger.debug("[AgentSwitch] This OpenCode client cannot switch the session agent; the next prompt will carry it.");
+            return false;
+        }
+        try {
+            const { error } = await switchAgent({ sessionID: session.id, agent: agentName });
+            if (error) {
+                logger.warn("[AgentSwitch] OpenCode refused the agent switch for session " + session.id + ":", error);
+                return false;
+            }
+            logger.info("[AgentSwitch] Session " + session.id + " now uses agent " + agentName);
+            return true;
+        }
+        catch (err) {
+            logger.warn("[AgentSwitch] Agent switch failed for session " + session.id + ":", err);
+            return false;
+        }
+    }
+    const server = getActiveOpencodeServer();
+    const result = await requestAgentSwitch({
+        serverUrl: server?.url,
+        auth: buildAuthHeader(server),
+        sessionID: session.id,
+        agent: agentName,
+    });
+    if (!result.ok) {
+        logger.warn("[AgentSwitch] Agent switch for session " + session.id + " did not reach the server: " + (result.reason ?? "unknown") + (result.status ? " (HTTP " + result.status + ")" : ""));
+        return false;
+    }
+    logger.info("[AgentSwitch] Session " + session.id + " now uses agent " + agentName);
+    return true;
+}
+`;
+await writeFile(agentSwitchServicePath, agentSwitchService, { mode: 0o644 });
+
+// /agent lists the agents of the current project and switches between them.
+const agentCommandPath = path.join(packageRoot, "bot/commands/agent-switch-command.js");
+const agentCommand = `import { getAvailableAgents, selectAgent, applyAgentConfiguredSettings } from "../../app/services/agent-selection-service.js";
+import { switchSessionAgent } from "../../app/services/agent-switch-service.js";
+import { parseAgentSwitchCommand } from "../../app/services/agent-mode-directive.js";
+import { getCurrentSession } from "../../app/services/session-service.js";
+import { logger } from "../../utils/logger.js";
+
+/** Lists the project's agents, or switches to the one named in the command. */
+export async function agentSwitchCommand(ctx) {
+    const parsed = parseAgentSwitchCommand(ctx.message?.text ?? "");
+    if (!parsed) return;
+    const agents = await getAvailableAgents();
+    const available = agents.map((entry) => entry.name).filter(Boolean);
+    if (!parsed.agent) {
+        await ctx.reply(available.length > 0
+            ? "Agents available here: " + available.join(", ") + "\\nSwitch with: /agent <name>"
+            : "No agents are available for this project.");
+        return;
+    }
+    if (available.length > 0 && !available.includes(parsed.agent)) {
+        await ctx.reply("Unknown agent \\"" + parsed.agent + "\\". Available agents: " + available.join(", "));
+        return;
+    }
+    try {
+        selectAgent(parsed.agent);
+        await applyAgentConfiguredSettings(parsed.agent);
+        const switched = await switchSessionAgent(parsed.agent);
+        const session = getCurrentSession();
+        logger.info("[AgentCommand] Agent switched to " + parsed.agent + " (server switch: " + (switched ? "ok" : "deferred") + ")");
+        await ctx.reply("✅ Agent switched to \\"" + parsed.agent + "\\"" +
+            (switched ? "." : " (applied with the next prompt).") +
+            (session ? " Session: " + session.id + "." : ""));
+    }
+    catch (err) {
+        logger.error("[AgentCommand] Agent switch failed:", err);
+        await ctx.reply("❌ Could not switch the agent: " + (err?.message ?? "unknown error"));
+    }
+}
+`;
+await writeFile(agentCommandPath, agentCommand, { mode: 0o644 });
+
 const removeUrl = pathToFileURL(path.resolve("scripts/removeprovider-command.mjs")).href;
 const router = await patch(path.join(packageRoot, "bot/routers/command-router.js"), (source) => {
-  if (!source.includes("removeProviderCommand")) {
+  let updated = source;
+  if (!updated.includes("removeProviderCommand")) {
     const importAnchor = 'import { mcpsCommand } from "../commands/mcp-catalog-command.js";';
     const routeAnchor = 'bot.command("mcps", (ctx) => mcpsCommand(ctx, container));';
-    if (!source.includes(importAnchor) || !source.includes(routeAnchor)) {
+    if (!updated.includes(importAnchor) || !updated.includes(routeAnchor)) {
       throw new Error("Upstream command router anchors changed.");
     }
-    source = source.replace(importAnchor, importAnchor + "\nimport { removeProviderCommand } from " + JSON.stringify(removeUrl) + ";");
-    source = source.replace(routeAnchor, routeAnchor + '\nbot.command("removeprovider", (ctx) => removeProviderCommand(ctx));');
+    updated = updated.replace(importAnchor, importAnchor + "\nimport { removeProviderCommand } from " + JSON.stringify(removeUrl) + ";");
+    updated = updated.replace(routeAnchor, routeAnchor + '\nbot.command("removeprovider", (ctx) => removeProviderCommand(ctx));');
   }
-  return source;
+  // /agent lists the project's agents and switches the active one from text.
+  // The inline agent picker cannot be reached from a plain chat message, so
+  // typing "you are in build mode now" used to change nothing at all.
+  if (!updated.includes("agentSwitchCommand")) {
+    const importAnchor = 'import { mcpsCommand } from "../commands/mcp-catalog-command.js";';
+    const routeAnchor = 'bot.command("mcps", (ctx) => mcpsCommand(ctx, container));';
+    if (!updated.includes(importAnchor) || !updated.includes(routeAnchor)) {
+      throw new Error("Upstream command router anchors changed.");
+    }
+    updated = updated.replace(importAnchor, importAnchor + '\nimport { agentSwitchCommand } from "../commands/agent-switch-command.js";');
+    updated = updated.replace(routeAnchor, routeAnchor + '\nbot.command("agent", (ctx) => agentSwitchCommand(ctx));');
+  }
+  return updated;
 }, "command router");
 
 const definitions = await patch(path.join(packageRoot, "bot/commands/definitions.js"), (source) => {
-  if (source.includes('command: "removeprovider"')) return source;
+  let updated = source;
   const commandsAnchor = "export const BOT_COMMANDS = getLocalizedBotCommands();";
   const builtinsAnchor = "export const BUILT_IN_COMMAND_NAMES = [";
-  if (!source.includes(commandsAnchor) || !source.includes(builtinsAnchor)) {
+  if (!updated.includes(commandsAnchor) || !updated.includes(builtinsAnchor)) {
     throw new Error("Upstream command definitions anchors changed.");
   }
-  return source
-    .replace(commandsAnchor, commandsAnchor + '\nBOT_COMMANDS.push({ command: "removeprovider", description: "Remove a provider by ID" });')
-    .replace(builtinsAnchor, builtinsAnchor + '\n  "removeprovider",');
+  if (!updated.includes('command: "removeprovider"')) {
+    updated = updated
+      .replace(commandsAnchor, commandsAnchor + '\nBOT_COMMANDS.push({ command: "removeprovider", description: "Remove a provider by ID" });')
+      .replace(builtinsAnchor, builtinsAnchor + '\n  "removeprovider",');
+  }
+  if (!updated.includes('command: "agent"')) {
+    updated = updated
+      .replace(commandsAnchor, commandsAnchor + '\nBOT_COMMANDS.push({ command: "agent", description: "Show or switch the active agent" });')
+      .replace(builtinsAnchor, builtinsAnchor + '\n  "agent",');
+  }
+  return updated;
 }, "command definitions");
+
+
+// Every prompt - direct, queued, or handed over - carries the active agent in
+// the system prompt, so the model always knows which agent owns the turn.
+const promptHandler = await patch(
+  path.join(packageRoot, "bot/handlers/prompt.js"),
+  (source) => {
+    let updated = source;
+    if (!updated.includes("agent-mode-directive.js")) {
+      updated = 'import { buildAgentModeDirective } from "../../app/services/agent-mode-directive.js";\n' + updated;
+    }
+    const agentAnchor = "        ...(selection.agent ? { agent: selection.agent } : {}),";
+    const agentReplacement = agentAnchor +
+      "\n        ...(selection.agent ? { system: buildAgentModeDirective({ agent: selection.agent }) } : {}),";
+    if (!updated.includes(agentReplacement)) {
+      if (!updated.includes(agentAnchor)) throw new Error("Upstream prompt options anchor changed; refusing to patch.");
+      updated = updated.replace(agentAnchor, agentReplacement);
+    }
+    return updated;
+  },
+  "prompt handler",
+);
+
+// The inline agent picker switches the agent locally; make it switch the
+// session on the server as well, so the change applies to the next turn.
+const agentSelectionHandler = await patch(
+  path.join(packageRoot, "bot/callbacks/agent-selection-callback-handler.js"),
+  (source) => {
+    let updated = source;
+    if (!updated.includes("agent-switch-service.js")) {
+      updated = 'import { switchSessionAgent } from "../../app/services/agent-switch-service.js";\n' + updated;
+    }
+    const selectAnchor = "        selectAgent(agentName);";
+    const selectReplacement = selectAnchor + "\n        await switchSessionAgent(agentName);";
+    if (!updated.includes(selectReplacement)) {
+      if (!updated.includes(selectAnchor)) throw new Error("Upstream agent selection anchor changed; refusing to patch.");
+      updated = updated.replace(selectAnchor, selectReplacement);
+    }
+    return updated;
+  },
+  "agent selection callback",
+);
 
 const callback = await patch(path.join(packageRoot, "bot/callbacks/model-selection-callback-handler.js"), (source) => {
   if (!source.includes("reconcileStoredModelSelection")) {
@@ -205,7 +400,7 @@ const sessionHandler = await patch(
 );
 
 // Generic context-overflow recovery (all providers, all models, all sessions).
-// OpenCode 2.2.5 only auto-compacts when the provider error message matches a fixed
+// OpenCode 2.4.5 only auto-compacts when the provider error message matches a fixed
 // regex list; NVIDIA answers HTTP 400 with {"message":"Invalid request","details":
 // {"type":"context_length","limit":...,"actual":...}}, which matches none of them,
 // so the session used to die permanently. This helper recognizes the overflow shape
@@ -217,6 +412,7 @@ const recoveryHelperPath = path.join(packageRoot, "app/services/overflow-recover
 const recoveryHelper = `import { opencodeClient } from "../../opencode/client.js";
 import { getStoredModel } from "./model-selection-service.js";
 import { getStoredAgent, resolveProjectAgent } from "./agent-selection-service.js";
+import { buildAgentModeDirective } from "./agent-mode-directive.js";
 import { logger } from "../../utils/logger.js";
 
 const OVERFLOW_PATTERNS = [
@@ -283,6 +479,7 @@ export async function recoverSessionFromOverflow(sessionID) {
             ...(session.directory ? { directory: session.directory } : {}),
             parts: [{ type: "text", text: lastUserText }],
             ...(agent ? { agent } : {}),
+            ...(agent ? { system: buildAgentModeDirective({ agent }) } : {}),
             ...(model?.providerID && model?.modelID
                 ? { model: { providerID: model.providerID, modelID: model.modelID }, ...(model.variant ? { variant: model.variant } : {}) }
                 : {}),
@@ -336,10 +533,62 @@ const variantMenu = await patch(
   "variant selection menu",
 );
 
+// After every successful /reload, reconcile reasoning variants + safe limits
+// against the live server for ALL providers/models by spawning the repo's
+// reconcile script when the bot runs from a repository checkout (CI does).
+// Any provider/model added or edited while the server runs is therefore fixed
+// immediately; elsewhere this is a silent no-op.
+const reconcileHookPath = path.join(packageRoot, "app/services/variant-reconcile-hook.js");
+const reconcileHook = `import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { logger } from "../../utils/logger.js";
+
+export function reconcileVariantsAfterReload() {
+    try {
+        const script = path.resolve(process.cwd(), "scripts", "reconcile-reasoning-variants.mjs");
+        if (!existsSync(script)) return;
+        logger.info("[ConfigReload] Reconciling reasoning variants and safe limits for all providers/models");
+        const child = spawn(process.execPath, [script], {
+            cwd: process.cwd(),
+            stdio: "ignore",
+            detached: true,
+            windowsHide: true,
+        });
+        child.unref();
+        child.once("error", (error) => logger.warn("[ConfigReload] Variant reconciliation failed to start:", error));
+    }
+    catch (error) {
+        logger.warn("[ConfigReload] Variant reconciliation skipped:", error);
+    }
+}
+`;
+await writeFile(reconcileHookPath, reconcileHook, { mode: 0o644 });
+
+const reloadService = await patch(
+  path.join(packageRoot, "app/services/config-reload-service.js"),
+  (source) => {
+    const importAnchor = 'import { logger } from "../../utils/logger.js";';
+    const importReplacement = importAnchor +
+      '\nimport { reconcileVariantsAfterReload } from "./variant-reconcile-hook.js";';
+    if (!source.includes(importAnchor)) throw new Error("Upstream config-reload import anchor changed.");
+    if (!source.includes("variant-reconcile-hook.js")) {
+      source = source.replace(importAnchor, importReplacement);
+    }
+    const anchor = 'logger.info("[ConfigReload] OpenCode configuration reloaded");';
+    const replacement = anchor + "\n    void reconcileVariantsAfterReload();";
+    if (source.includes(replacement)) return source;
+    if (!source.includes(anchor)) throw new Error("Upstream config-reload anchor changed.");
+    return source.replace(anchor, replacement);
+  },
+  "config reload service",
+);
+
 process.stdout.write(
   "Provider removal, provider-menu refresh, truthful Favorites list, " +
-    "context-overflow recovery, and clear no-variants notice: " +
-    (router || definitions || callback || modelSelection || sessionMenu || sessionHandler || aggregator || variantMenu
+    "context-overflow recovery, post-reload variant reconciliation, clear no-variants notice, " +
+    "and authoritative agent-mode directives: " +
+    (router || definitions || callback || modelSelection || sessionMenu || sessionHandler || aggregator || variantMenu || reloadService || promptHandler || agentSelectionHandler
       ? "installed.\n"
       : "already installed.\n"),
 );

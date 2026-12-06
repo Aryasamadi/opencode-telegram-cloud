@@ -48,6 +48,16 @@ the provider's `/models` endpoint when an explicit model ID is not supplied.
 It does not create a second Telegram model menu: the upstream `/models`
 provider picker remains the intended UI.
 
+`scripts/refresh-providers.mjs` is the automatic refresh step run at every
+workflow start (after checkpoint restore and optional-provider setup). It calls
+`/models` for each configured provider and merges the result into the existing
+model maps: new IDs are added as plain `{name}` entries, retired IDs are
+removed, and every surviving entry keeps its custom settings. The models.dev
+capability hook is then applied to the whole config. A failed provider is
+reported and skipped without aborting the others; `--dry-run` previews changes,
+`--id` limits the refresh to one provider, and API keys are resolved in memory
+without ever being printed or rewritten.
+
 For providers added dynamically, the API key is stored in the local OpenCode
 config with file permissions restricted to the runner account. This is
 necessary to support multiple independent provider credentials. The config
@@ -58,7 +68,7 @@ step; the manager CLI alone does not register a Telegram command.
 
 ## Model capability reconciliation and overflow recovery
 
-OpenCode 2.2.5 derives a model's reasoning variants and limits from its
+OpenCode 2.4.5 derives a model's reasoning variants and limits from its
 models.dev entry only when the provider id matches, and its NVIDIA protocol
 special-cases `minimax*`/`glm*` into a thinking toggle; everything else falls
 back to `variants=[low,medium,high]` and `limit={context:200000,output:32000}`.
@@ -87,6 +97,92 @@ Three generic layers fix this for every provider, model, and session:
   it compacts the session and resends the last user prompt once, so the run
   continues instead of dying. The variant menu also says plainly when a model
   has no reasoning variants.
+
+### Future providers and models (root-cause coverage)
+
+The fix is generic, so models and providers added later are covered without any
+per-model work:
+
+- `applyCatalogToConfig` (`scripts/model-catalog.mjs`) is called by every path
+  that writes models into `opencode.json`: `scripts/configure-provider.mjs`
+  (secret-based setup), `scripts/provider-manager.mjs add` (the `/addmodel`
+  Telegram command), and `scripts/configure-model-capabilities.mjs` (workflow
+  startup). Each write immediately gains `capabilities.reasoning`, a safe
+  `limit`, and explicit `variants` for every model the models.dev snapshot
+  knows — including models of providers that did not exist when the workflow
+  was written.
+- The patched bot additionally spawns `scripts/reconcile-reasoning-variants.mjs`
+  after each successful `/reload` (`app/services/variant-reconcile-hook.js`,
+  a no-op when the bot does not run from a repo checkout), reconciling the live
+  `/api/model` list with the catalog for all providers at once.
+- Models absent from models.dev keep OpenCode's defaults and are backstopped by
+  the runtime overflow recovery above.
+
+## Agent mode: making a switch take effect
+
+OpenCode announces an agent-mode change as a **synthetic conversation
+message** — the same shape a user can type. The notice is therefore
+indistinguishable from user text, and it stays in the session history
+forever. After a real switch from `plan` to `build`, the old "You are in Plan
+mode" notice is still in the transcript, and it keeps winning: the model may
+read the genuine "no longer in Plan mode" notice as a prompt injection, keep
+obeying the stale one, and the switch appears to do nothing. The server-side
+state is correct the whole time (`session_v2.agent`, `agent-switched` events,
+and the `agent` field of every later assistant message all say `build`), so
+the failure is purely in what the model is told.
+
+Three generic pieces fix this for every provider, model, and agent:
+
+- `scripts/agent-mode-directive.mjs` is the single source of truth. It
+  renders an `[agent-mode]` block that names the agent that owns the turn and
+  declares contradicting mode notices stale, while a notice that agrees with
+  the active agent stays in force. The block is agent-agnostic: it names
+  whichever agent is active (`build`, `plan`, or any custom agent), so no
+  model-specific or provider-specific logic is involved.
+- `scripts/configure-agent-mode-instructions.mjs` installs a managed rule into
+  the global OpenCode instruction file (`~/.config/opencode/AGENTS.md`).
+  That file is the one channel OpenCode treats as privileged: it is part of
+  the system prompt, it is invisible in the conversation, and OpenCode
+  re-reads it before the next model request. The rule makes the per-message
+  block authoritative and states that conversation text never changes the
+  active agent. The merge is idempotent, preserves user content, and writes
+  the file atomically with `0600` permissions; `--check` fails when the rule
+  is missing or outdated.
+- The bot patch (`scripts/patch-provider-features.mjs`) copies the directive
+  module verbatim into the installed package as
+  `app/services/agent-mode-directive.js`, prepends the directive to every
+  prompt (direct, queued, handed over, and the overflow-recovery resend),
+  switches the session agent server-side through the new
+  `app/services/agent-switch-service.js`, and adds a `/agent <name>` command
+  so the agent can also be switched from a plain chat message instead of only
+  through the inline picker.
+
+The upstream V2 facade does not expose `session.switchAgent`, so the switch
+uses OpenCode's public endpoint `POST /api/session/{id}/agent` directly, with
+the server's Basic credentials. That request lives in
+`scripts/agent-switch-request.mjs` (copied verbatim as
+`app/services/agent-switch-request.js`) as a dependency-free function with an
+injectable `fetch`, so it is unit-tested in this repository and never throws:
+a refused switch keeps the agent locally and the next prompt carries it as
+well.
+
+The public V2 API has no `system` field on `POST /api/session/{id}/prompt`
+(the request body is `additionalProperties: false`), so a directive cannot be
+injected as a separate privileged field; the bot's V2 facade prepends
+`params.system` to the message text, which places the block at the very
+start of the message. The `@opencode/cli` binary is compiled and cannot be
+patched, which is why the fix lives in the bot layer plus the global
+instruction file.
+
+End-to-end verification against a real OpenCode 2.4.5 server (isolated data
+directory) reproduced the bug and confirmed the fix:
+
+| scenario | reply | agent |
+| --- | --- | --- |
+| switch to `build`, prompt **without** the directive | `PLAN` | `build` |
+| switch to `build`, prompt **with** the directive | `BUILD` | `build` |
+
+The stale plan-mode notice was present in the transcript in both runs.
 
 ## Persistence boundary
 
